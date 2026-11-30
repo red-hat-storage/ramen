@@ -1,6 +1,6 @@
 module github.com/ramendr/ramen
 
-go 1.19
+go 1.19.13
 
 require (
 	github.com/aws/aws-sdk-go v1.44.289
