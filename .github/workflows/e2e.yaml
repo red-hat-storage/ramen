@@ -24,16 +24,16 @@
 #                     | so the job token is not stored in .git/config.
 #   Repo secrets      | Not used by this workflow. Do NOT add secrets
 #                     | without reviewing the security implications.
-#   Skipped status    | skip reads the pull request file list from the API.
-#                     | It does not check out the pull request. It posts
-#                     | success only when e2e is not required.
+#   Skipped status    | check gets the file list for pinned commits from
+#                     | the API without checking out the pull request.
+#                     | skip posts success only when e2e is not required.
 name: e2e
 
 on:
   issue_comment:
     types: [created]
   # ramen runs on every pull request, including a docs-only change.
-  # requested starts skip when that run is queued. The file list is
+  # requested starts check when that run is queued. The file list is
   # already on the pull request.
   workflow_run:
     workflows: [ramen]
@@ -47,7 +47,8 @@ env:
   MAX_WORKERS: 4
   BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
   CONTEXT: e2e / test
-  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+  # Identify skip statuses by their run URL rather than their description.
+  SKIP_URL_FRAGMENT: '#skip'
 
 jobs:
   start:
@@ -72,11 +73,9 @@ jobs:
           format('{0}/test e2e{1}', fromJSON('"\n"'), fromJSON('"\r\n"'))
         )
       )
-    # A new event waits for this check. Cancelling it would cancel the test.
-    # queue: max keeps every pending start. The default queue keeps one and
-    # cancels the rest.
+    # Serialize PR writes with finish and skip without canceling jobs.
     concurrency:
-      group: ${{ github.workflow }}-start-${{ github.event.issue.number }}
+      group: pr-${{ github.event.issue.number }}-write
       cancel-in-progress: false
       queue: max
     permissions:
@@ -87,6 +86,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       head_sha: ${{ steps.head.outputs.head_sha }}
+      run_attempt: ${{ steps.pending.outputs.run_attempt }}
     steps:
     # The default branch, for OWNERS. This is not the commit under test.
     - name: Checkout base branch
@@ -153,17 +153,32 @@ jobs:
         fi
         echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
 
-    - name: Post pending e2e status
+    - name: Post pending e2e status unless skipped
+      id: pending
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         HEAD_SHA: ${{ steps.head.outputs.head_sha }}
       run: |
-        gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
-            -f state=pending \
-            -f context="$CONTEXT" \
-            -f description="e2e started" \
-            -f target_url="$RUN_URL"
+        skipped="$(gh api --paginate \
+            "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '
+              .statuses[]
+              | select(.context == env.CONTEXT and .state == "success")
+              | select((.target_url // "") | endswith(env.SKIP_URL_FRAGMENT))
+              | "skipped"
+            ')"
+        if [ -n "$skipped" ]; then
+          echo "e2e is not required; leaving the skip status unchanged"
+        else
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+              -f state=pending \
+              -f context="$CONTEXT" \
+              -f description="e2e started" \
+              -f target_url="$run_url"
+        fi
+        echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
     # Runs when authorization or the head check fails, and after they pass.
     # A failed comment does not fail the job.
@@ -180,7 +195,7 @@ jobs:
         JOB_STATUS: ${{ job.status }}
         HEAD_SHA: ${{ steps.head.outputs.head_sha }}
         RUN_NUMBER: ${{ github.run_number }}
-        RUN_ATTEMPT: ${{ github.run_attempt }}
+        RUN_ATTEMPT: ${{ steps.pending.outputs.run_attempt }}
       run: |
         if [ -n "$ERROR" ]; then
           body="$(printf 'Hey @%s, %s' "$AUTHOR" "$ERROR")"
@@ -188,8 +203,9 @@ jobs:
             body="$(printf '%s\n\n%s' "$body" "$RECOVERY")"
           fi
         elif [ "$JOB_STATUS" = success ]; then
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT"
           body="$(printf 'Hey @%s, [e2e run %s#%s](%s) started for %s.' \
-              "$AUTHOR" "$RUN_NUMBER" "$RUN_ATTEMPT" "$RUN_URL" "${HEAD_SHA:0:12}")"
+              "$AUTHOR" "$RUN_NUMBER" "$RUN_ATTEMPT" "$run_url" "${HEAD_SHA:0:12}")"
         else
           exit 0
         fi
@@ -330,16 +346,56 @@ jobs:
     needs: [start, test]
     # Skip if start failed.
     if: always() && needs.start.result == 'success'
+    concurrency:
+      group: pr-${{ github.event.issue.number }}-write
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       actions: read
+      checks: read
       contents: read
       pull-requests: write
       statuses: write
     steps:
+    - name: Check e2e status ownership
+      id: owner
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+        RUN_ATTEMPT: ${{ needs.start.outputs.run_attempt }}
+      run: |
+        # The combined status returns the latest status for each context.
+        if ! owner_url="$(gh api --paginate \
+            "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '.statuses[] | select(.context == env.CONTEXT) | .target_url // empty')"; then
+          echo "::error::Could not check e2e status ownership for $HEAD_SHA"
+          exit 1
+        fi
+
+        # url#fragment -> url, #fragment
+        url="${owner_url%%#*}"
+        fragment="${owner_url#"$url"}"
+
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT"
+        owned=false
+        skipped=false
+        if [ "$fragment" = "$SKIP_URL_FRAGMENT" ]; then
+          # The manual run can comment but cannot replace the skip status.
+          skipped=true
+          echo "e2e is not required; leaving the skip status unchanged"
+        elif [ "$url" = "$run_url" ]; then
+          owned=true
+        else
+          echo "This run does not own the e2e status for $HEAD_SHA; leaving it unchanged"
+        fi
+        echo "owned=$owned" >> "$GITHUB_OUTPUT"
+        echo "skipped=$skipped" >> "$GITHUB_OUTPUT"
+
     - name: Compute test duration
       id: test
-      if: needs.test.result == 'success' || needs.test.result == 'failure'
+      if: steps.owner.outputs.owned == 'true' && (needs.test.result == 'success' || needs.test.result == 'failure')
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
@@ -366,13 +422,14 @@ jobs:
     - name: Post e2e status
       # A canceled test leaves the pending status, so the newer run can replace it.
       # Duration is optional. always() posts the result when that step failed.
-      if: always() && (needs.test.result == 'success' || needs.test.result == 'failure')
+      if: always() && steps.owner.outputs.owned == 'true' && (needs.test.result == 'success' || needs.test.result == 'failure')
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         HEAD_SHA: ${{ needs.start.outputs.head_sha }}
         TEST_RESULT: ${{ needs.test.result }}
         DURATION: ${{ steps.test.outputs.duration }}
+        RUN_ATTEMPT: ${{ needs.start.outputs.run_attempt }}
       run: |
         if [ "$TEST_RESULT" = success ]; then
           state=success
@@ -384,18 +441,79 @@ jobs:
         if [ -n "$DURATION" ]; then
           description="$description in $DURATION"
         fi
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT"
         echo "e2e status: $state ($description)"
         gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
             -f state="$state" \
             -f context="$CONTEXT" \
             -f description="$description" \
-            -f target_url="$RUN_URL"
+            -f target_url="$run_url"
 
-    # A canceled test gets a comment and does not change the status.
+    - name: Read current pull request head
+      id: head
+      if: >-
+        always() && (steps.owner.outputs.owned == 'true' || steps.owner.outputs.skipped == 'true') &&
+        (needs.test.result == 'success' || needs.test.result == 'failure')
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+      run: |
+        if ! current_head="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)" ||
+            [ -z "$current_head" ]; then
+          echo "::warning::Failed to check the pull request head"
+          exit 0
+        fi
+        if [ "$current_head" = "$HEAD_SHA" ]; then
+          moved=false
+        else
+          moved=true
+        fi
+        echo "moved=$moved" >> "$GITHUB_OUTPUT"
+
+    - name: Check whether a replacement canceled the test
+      id: replacement
+      if: >-
+        always() && (steps.owner.outputs.owned == 'true' || steps.owner.outputs.skipped == 'true') &&
+        needs.test.result == 'cancelled'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+      run: |
+        # The test job has cancel-in-progress enabled, so GitHub attaches
+        # the concurrency annotation to its check run, not to finish.
+        # Look for the canceled test in the current attempt. On a partial
+        # rerun, start's attempt can refer to a different test execution.
+        if ! test_job_id="$(gh api --paginate \
+            "repos/$REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "test" and .conclusion == "cancelled") | .id')"; then
+          echo "::warning::Failed to find the canceled e2e test job"
+          exit 0
+        fi
+        if [ -z "$test_job_id" ]; then
+          echo "::warning::No canceled e2e test job found in this attempt"
+          exit 0
+        fi
+
+        # GitHub does not expose a structured cancellation reason. Keep the
+        # comment if the annotation is missing, unfamiliar, or unavailable.
+        # Example: Canceling since a higher priority waiting request for e2e-test-32 exists
+        if ! replacement="$(gh api --paginate \
+            "repos/$REPO/check-runs/$test_job_id/annotations?per_page=100" \
+            --jq '.[] | .message | select(startswith("Canceling since a higher priority"))')"; then
+          echo "::warning::Failed to read annotations for the canceled e2e test job"
+        elif [ -n "$replacement" ]; then
+          echo "Skipping cancellation comment: $replacement"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        fi
+
     # always() posts the result when an earlier finish step failed.
     # A failed comment does not fail the job.
     - name: Comment on the pull request
-      if: always()
+      if: >-
+        always() && (steps.owner.outputs.owned == 'true' || steps.owner.outputs.skipped == 'true') &&
+        steps.replacement.outputs.found != 'true'
       continue-on-error: true
       env:
         GH_TOKEN: ${{ github.token }}
@@ -404,8 +522,9 @@ jobs:
         TEST_RESULT: ${{ needs.test.result }}
         AUTHOR: ${{ github.event.comment.user.login }}
         HEAD_SHA: ${{ needs.start.outputs.head_sha }}
+        HEAD_MOVED: ${{ steps.head.outputs.moved }}
         RUN_NUMBER: ${{ github.run_number }}
-        RUN_ATTEMPT: ${{ github.run_attempt }}
+        RUN_ATTEMPT: ${{ needs.start.outputs.run_attempt }}
       run: |
         case "$TEST_RESULT" in
           success) verb=passed ;;
@@ -413,28 +532,27 @@ jobs:
           cancelled) verb=canceled ;;
           *) exit 0 ;;
         esac
+
+        warning=
+        if [ "$HEAD_MOVED" = true ] && [ "$TEST_RESULT" != cancelled ]; then
+          warning="$(printf '%s\n' \
+              '> [!IMPORTANT]' \
+              '> The pull request head moved after starting e2e.' \
+              '> Please add a new `/test e2e` comment to test the current version.')"
+        fi
+
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT"
         body="$(printf 'Hey @%s, [e2e run %s#%s](%s) %s for %s.' \
-            "$AUTHOR" "$RUN_NUMBER" "$RUN_ATTEMPT" "$RUN_URL" "$verb" "${HEAD_SHA:0:12}")"
-        # A canceled run usually means a newer run replaced it. Commenting that
-        # head moved would be too noisy.
-        if [ "$TEST_RESULT" != cancelled ]; then
-          if ! current_head="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)" ||
-              [ -z "$current_head" ]; then
-            echo "::warning::Failed to check the pull request head"
-          elif [ "$current_head" != "$HEAD_SHA" ]; then
-            warning="$(printf '%s\n' \
-                '> [!IMPORTANT]' \
-                '> The pull request head moved after starting e2e.' \
-                '> Please add a new `/test e2e` comment to test the current version.')"
-            body="$(printf '%s\n\n%s' "$body" "$warning")"
-          fi
+            "$AUTHOR" "$RUN_NUMBER" "$RUN_ATTEMPT" "$run_url" "$verb" "${HEAD_SHA:0:12}")"
+        if [ -n "$warning" ]; then
+          body="$(printf '%s\n\n%s' "$body" "$warning")"
         fi
         echo "comment: $body"
         gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" \
             --raw-field body="$body"
 
-  # Posts a success status when this change does not require e2e.
-  skip:
+  # Check if the PR head requires e2e. If not, skip updates its status.
+  check:
     if: >-
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request'
@@ -442,16 +560,51 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      statuses: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      skip: ${{ steps.check.outputs.skip }}
     steps:
-    - name: Check if e2e is required
-      id: check
+    # Skipping e2e is a convenience for PRs targeting the default branch.
+    # The status belongs to the commit, so a docs-only diff against another
+    # branch must not exempt that commit from e2e on main. We can extend
+    # this policy to release branches if we start running e2e there.
+    - name: Find pull request and base commit
+      id: pr
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
         HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        pr="$(gh api --method GET "repos/$REPO/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" -f base="$DEFAULT_BRANCH" \
+            --jq '
+              [
+                .[]
+                | select(.head.sha == env.HEAD_SHA)
+                | {pr_number: .number, base_sha: .base.sha}
+              ][0] // empty
+            ')"
+        if [ -z "$pr" ]; then
+          echo "::warning::No open pull request to $DEFAULT_BRANCH at $HEAD_SHA; not marking e2e as skipped"
+          exit 0
+        fi
+        pr_number="$(jq -er '.pr_number' <<< "$pr")"
+        base_sha="$(jq -er '.base_sha' <<< "$pr")"
+        echo "Checking PR $pr_number: $base_sha...$HEAD_SHA"
+        echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+        echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+    - name: Check if e2e is required
+      id: check
+      if: steps.pr.outputs.pr_number != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
       shell: python3 {0}
       run: |
         import json
@@ -475,6 +628,9 @@ jobs:
             r"^LICENSE$",
             r"^LICENSES/.*",
             r"^OWNERS$",
+
+            # Git author and committer aliases do not affect e2e.
+            r"^\.mailmap$",
 
             # GitHub configuration. e2e.yaml is always run from the
             # default branch (issue_comment and workflow_run triggers),
@@ -519,57 +675,32 @@ jobs:
             r"^.*/testdata/.*",
         ]
 
-        def gh(*args):
-            return subprocess.run(
-                ["gh", "api", *args],
-                check=True,
-                text=True,
-                stdout=subprocess.PIPE,
-            ).stdout.strip()
-
         repo = os.environ["REPO"]
+        base_sha = os.environ["BASE_SHA"]
         head_sha = os.environ["HEAD_SHA"]
-        head_owner, _ = os.environ["HEAD_REPOSITORY"].split("/", 1)
-        head_branch = os.environ["HEAD_BRANCH"]
 
-        # A fork commit is not a commit of this repository, so searching
-        # commits here returns no pull request. List pull requests from
-        # that fork branch and keep the one with this head. The same SHA
-        # is the same content, so the first result is enough.
-        pr_number = gh(
-            f"repos/{repo}/pulls?state=open&head={head_owner}:{head_branch}",
-            "--jq", "[.[] | select(.head.sha == env.HEAD_SHA) | .number][0]",
-        )
-        if not pr_number:
-            sys.exit(f"::error::no pull request for {head_sha}")
-
-        print(f"pull request: {pr_number}")
-        print(f"head: {head_sha}")
-
-        changed_files = int(gh(f"repos/{repo}/pulls/{pr_number}", "--jq", ".changed_files"))
-        if changed_files == 0:
-            print("no changed files")
+        # Compare pinned commits so a push cannot change the diff.
+        # GitHub returns at most 300 files, all on the first page.
+        endpoint = f"repos/{repo}/compare/{base_sha}...{head_sha}?per_page=1&page=1"
+        response = subprocess.check_output(["gh", "api", endpoint])
+        files = json.loads(response).get("files")
+        if files is None:
+            print("::warning::Compare response is missing the file list; not marking e2e as skipped")
+            sys.exit(0)
+        if len(files) >= 300:
+            print("::warning::Compare file list reached the 300-file limit and may be truncated; not marking e2e as skipped")
+            sys.exit(0)
+        if not files:
+            print("No changed files")
             sys.exit(0)
 
-        # GitHub returns at most 3000 file records. A shorter list than
-        # changed_files hides a later file, so this change cannot be skipped.
-        # A rename lists the new name and the old name. Either one can
-        # require e2e. Count records before adding the old name.
-        changes = gh(
-            "--paginate",
-            f"repos/{repo}/pulls/{pr_number}/files",
-            "--jq", ".[] | {filename, previous_filename}",
-        ).splitlines()
-        if len(changes) != changed_files:
-            print(f"file list is incomplete: {len(changes)} of {changed_files}")
-            sys.exit(0)
-
+        # Either path of a rename can require e2e.
         names = []
-        for line in changes:
-            change = json.loads(line)
+        for change in files:
             names.append(change["filename"])
-            if change["previous_filename"]:
-                names.append(change["previous_filename"])
+            previous_name = change.get("previous_filename")
+            if previous_name:
+                names.append(previous_name)
 
         skip_re = re.compile("|".join(f"(?:{pattern})" for pattern in SKIP))
         requires_e2e = [name for name in names if not skip_re.fullmatch(name)]
@@ -583,17 +714,30 @@ jobs:
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             out.write("skip=true\n")
 
+  # Post success when check determines e2e is not required.
+  # Use the PR number from check to share the write lock with start and finish.
+  skip:
+    needs: check
+    if: needs.check.outputs.skip == 'true'
+    concurrency:
+      group: pr-${{ needs.check.outputs.pr_number }}-write
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
     - name: Post skipped e2e status
-      id: status
-      if: steps.check.outputs.skip == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         SKIP_DESCRIPTION: skipped - this change does not require e2e
       run: |
         echo "e2e status: success ($SKIP_DESCRIPTION)"
         gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
             -f state=success \
             -f context="$CONTEXT" \
-            -f description="$SKIP_DESCRIPTION"
+            -f description="$SKIP_DESCRIPTION" \
+            -f target_url="$RUN_URL$SKIP_URL_FRAGMENT"
