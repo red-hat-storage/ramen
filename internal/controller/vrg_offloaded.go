@@ -22,20 +22,10 @@ import (
 	"github.com/ramendr/ramen/internal/controller/util"
 )
 
-func isOffloadedByPeerClass(scName, sID string, peerClass *ramendrv1alpha1.PeerClass) bool {
-	if scName != peerClass.StorageClassName {
-		return false
-	}
-
-	if !slices.Contains(peerClass.StorageID, sID) {
-		return false
-	}
-
-	if !peerClass.Offloaded {
-		return false
-	}
-
-	return true
+// isOffloadedByPeerClass reports whether peerClass records scName as offloaded storage, matched by
+// idMatches: groupReplicationID when the StorageClass carries the offloaded label, storageID otherwise.
+func isOffloadedByPeerClass(scName string, peerClass *ramendrv1alpha1.PeerClass, idMatches bool) bool {
+	return scName == peerClass.StorageClassName && peerClass.Offloaded && idMatches
 }
 
 func (v *VRGInstance) pvcIsOffloaded(pvc *corev1.PersistentVolumeClaim) bool {
@@ -48,34 +38,6 @@ func (v *VRGInstance) pvcIsOffloaded(pvc *corev1.PersistentVolumeClaim) bool {
 	}
 
 	return util.HasLabel(storageClass, StorageOffloadedLabel)
-}
-
-// rejectOffloadedPVCsWithoutPeers errors for an offloaded PVC with no peer class, which would
-// otherwise be reported protected with no VolumeGroupReplication. A StorageClass that cannot be
-// read is an error too, because offloaded storage cannot be ruled out.
-func (v *VRGInstance) rejectOffloadedPVCsWithoutPeers(pvcList *corev1.PersistentVolumeClaimList) error {
-	for idx := range pvcList.Items {
-		pvc := &pvcList.Items[idx]
-
-		// Offloaded is a StorageClass label, so a PVC without a class name cannot be offloaded.
-		if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName == "" {
-			continue
-		}
-
-		storageClass, err := v.getStorageClass(pvc)
-		if err != nil {
-			return err
-		}
-
-		if !util.HasLabel(storageClass, StorageOffloadedLabel) {
-			continue
-		}
-
-		return fmt.Errorf("PVC (%s/%s) uses offloaded storage but the VolumeReplicationGroup has no peer classes",
-			pvc.GetNamespace(), pvc.GetName())
-	}
-
-	return nil
 }
 
 // isNonOffloadedSync reports whether the VRG is sync and the storage is not offloaded.
@@ -103,14 +65,42 @@ func (v *VRGInstance) pvStorageIsOffloaded(pv *corev1.PersistentVolume) (bool, e
 func (v *VRGInstance) isOffloadedByPeerClasses(
 	sc *storagev1.StorageClass, peerClasses []ramendrv1alpha1.PeerClass,
 ) (bool, error) {
-	if !util.HasLabel(sc, StorageIDLabel) {
-		return false, fmt.Errorf("missing %s label in StorageClass (%s)", StorageIDLabel, sc.GetName())
+	if util.HasLabel(sc, StorageOffloadedLabel) {
+		return matchOffloadedSCToPeers(sc, peerClasses)
 	}
 
-	sID := sc.GetLabels()[StorageIDLabel]
+	// sc has no offloaded label: fall back to storageID so a same-name peerClass still claiming
+	// it as offloaded isn't missed, no matter why that label is absent on sc.
+	if sID, ok := sc.GetLabels()[StorageIDLabel]; ok {
+		for idx := range peerClasses {
+			pc := &peerClasses[idx]
+			if isOffloadedByPeerClass(sc.GetName(), pc, slices.Contains(pc.StorageID, sID)) {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
+}
+
+// matchOffloadedSCToPeers matches an offloaded StorageClass by groupReplicationID: it names the
+// same storage on both clusters and survives a relabel, unlike storageID, which is per cluster and
+// corrected under us whenever the peer cluster relabels. storageID is still required to be present,
+// since an offloaded StorageClass missing it is a misconfiguration regardless of how we match.
+func matchOffloadedSCToPeers(sc *storagev1.StorageClass, peerClasses []ramendrv1alpha1.PeerClass) (bool, error) {
+	grID, ok := sc.GetLabels()[GroupReplicationIDLabel]
+	if !ok {
+		return false, fmt.Errorf("missing %s label in offloaded StorageClass (%s)",
+			GroupReplicationIDLabel, sc.GetName())
+	}
+
+	if !util.HasLabel(sc, StorageIDLabel) {
+		return false, fmt.Errorf("missing %s label in offloaded StorageClass (%s)", StorageIDLabel, sc.GetName())
+	}
 
 	for idx := range peerClasses {
-		if isOffloadedByPeerClass(sc.GetName(), sID, &peerClasses[idx]) {
+		pc := &peerClasses[idx]
+		if isOffloadedByPeerClass(sc.GetName(), pc, grID == pc.GroupReplicationID) {
 			return true, nil
 		}
 	}
@@ -144,20 +134,42 @@ func (v *VRGInstance) hasGlobalPeerClass(peerClasses []ramendrv1alpha1.PeerClass
 
 // processOffloadedPVCs ensures either all PVCs for the VRG are offloaded, or none are. IF all are offloaded then
 // the VR PVC list is updated with the PVC list
-//
-//nolint:gocognit,cyclop,funlen
 func (v *VRGInstance) processOffloadedPVCs(
 	pvcList *corev1.PersistentVolumeClaimList,
 	peerClasses []ramendrv1alpha1.PeerClass,
 ) (bool, error) {
-	if len(peerClasses) == 0 {
-		return false, nil
+	offloaded, err := v.countOffloadedPVCs(pvcList, peerClasses)
+	if err != nil {
+		return false, err
 	}
 
-	offloaded := false
+	if !offloaded {
+		return offloaded, nil
+	}
+
+	return offloaded, v.labelAndAssignOffloadedPVCs(pvcList)
+}
+
+// countOffloadedPVCs checks that every PVC agrees with its peerClasses on offload support, and
+// that they're either all offloaded or none are.
+func (v *VRGInstance) countOffloadedPVCs(
+	pvcList *corev1.PersistentVolumeClaimList,
+	peerClasses []ramendrv1alpha1.PeerClass,
+) (bool, error) {
+	offloadedCount := 0
+	examinedCount := 0
 
 	for idx := range pvcList.Items {
 		pvc := &pvcList.Items[idx]
+
+		// Offloaded is a StorageClass label, so a PVC without a class name cannot be offloaded. Count
+		// it as examined and not offloaded, so it still trips the mix check below if the rest of the
+		// list is offloaded, instead of silently reaching labelAndAssignOffloadedPVCs afterward.
+		if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName == "" {
+			examinedCount++
+
+			continue
+		}
 
 		storageClass, err := v.getStorageClass(pvc)
 		if err != nil {
@@ -183,30 +195,28 @@ func (v *VRGInstance) processOffloadedPVCs(
 			)
 		}
 
-		if idx == 0 {
-			if pvcOffloadedBySC {
-				offloaded = true
-			}
+		examinedCount++
 
-			continue
+		if pvcOffloadedBySC {
+			offloadedCount++
 		}
+	}
 
-		if pvcOffloadedBySC == offloaded {
-			continue
-		}
-
+	if offloadedCount != 0 && offloadedCount != examinedCount {
 		return false, fmt.Errorf("invalid list of PVCs to protect, found a mix of offloaded and non-offloaded PVCs")
 	}
 
-	if !offloaded {
-		return offloaded, nil
-	}
+	return offloadedCount > 0, nil
+}
 
+// labelAndAssignOffloadedPVCs labels offloaded PVCs for consistency group replication and
+// records them as the VolumeReplication PVC list.
+func (v *VRGInstance) labelAndAssignOffloadedPVCs(pvcList *corev1.PersistentVolumeClaimList) error {
 	for idx := range pvcList.Items {
 		pvc := &pvcList.Items[idx]
 
 		if err := v.addVolRepConsistencyGroupLabel(pvc); err != nil {
-			return offloaded, fmt.Errorf("failed to label offloaded PVC %s/%s for consistency group (%w)",
+			return fmt.Errorf("failed to label offloaded PVC %s/%s for consistency group (%w)",
 				pvc.GetNamespace(), pvc.GetName(), err)
 		}
 	}
@@ -216,7 +226,7 @@ func (v *VRGInstance) processOffloadedPVCs(
 
 	v.log.Info(fmt.Sprintf("Found %d PVCs targeted for offloaded protection", len(v.volRepPVCs)))
 
-	return offloaded, nil
+	return nil
 }
 
 // processGloballyOffloadedPVCs validates that all offloaded PVCs in the list are
