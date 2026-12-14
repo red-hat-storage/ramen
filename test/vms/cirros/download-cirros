@@ -15,7 +15,7 @@ import time
 
 def main():
     p = argparse.ArgumentParser("download-cirros")
-    p.add_argument("--cirros-version", default="0.6.2", help="Cirros version")
+    p.add_argument("--cirros-version", default="0.6.3", help="Cirros version")
     p.add_argument("-o", "--output", help="Output filename")
     p.add_argument("-v", "--verbose", action="store_true", help="Be more verbose")
     args = p.parse_args()
@@ -66,7 +66,14 @@ def make_nocloud_img(tmp_dir, out):
         f.write("#!/bin/sh\n")
     os.chmod(user_data, 0o700)
 
-    cmd = ["cloud-localds", out, user_data, meta_data]
+    cmd = [
+        "xorrisofs",
+        "-volid", "cidata",
+        "-joliet",
+        "-rational-rock",
+        "-output", out,
+        user_data, meta_data,
+    ]
     logging.debug("Running %s", cmd)
     subprocess.run(cmd, check=True)
 
@@ -85,16 +92,25 @@ def unpack_rootfs(boot_img, nocloud_img):
         "-drive",
         f"if=virtio,file={nocloud_img},format=raw",
         "-nographic",
-        "-net",
-        "none",
+        # Cirros 0.6.3 waits ~3 minutes for dhcpcd when there is no network
+        # interface. A user-mode nic gets a lease immediately.
+        "-nic",
+        "user,model=virtio-net-pci",
         "-monitor",
         "none",
         "-serial",
         "stdio",
     ]
-    logging.debug("Staring process %s", cmd)
+    # Search Rocky's /usr/libexec last. Avoid a leading colon when PATH is
+    # empty or unset, since that would search the current directory first.
+    env = os.environ.copy()
+    path = env.get("PATH")
+    env["PATH"] = f"{path}:/usr/libexec" if path else "/usr/libexec"
+
+    logging.debug("Starting process %s", cmd)
     p = subprocess.Popen(
         cmd,
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
