@@ -12,6 +12,7 @@ import (
 	virtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	ramendrv1alpha1 "github.com/ramendr/ramen/api/v1alpha1"
 	"github.com/ramendr/ramen/internal/controller/core"
 )
 
@@ -19,6 +20,14 @@ const (
 	KindVirtualMachine = "VirtualMachine"
 	KubeVirtAPIVersion = "kubevirt.io/v1"
 )
+
+// IsVMRecipe reports whether the given KubeObjectProtectionSpec references
+// the built-in VM recipe.
+func IsVMRecipe(kop *ramendrv1alpha1.KubeObjectProtectionSpec) bool {
+	return kop != nil &&
+		kop.RecipeRef != nil &&
+		kop.RecipeRef.Name == core.VMRecipeName
+}
 
 func ListVMsByLabelSelector(
 	ctx context.Context,
