@@ -265,9 +265,9 @@ func drclusterConditionExpect(
 }
 
 func validateClusterManifest(apiReader client.Reader, drcluster *ramen.DRCluster, disabled bool) {
-	expectedCount := 12
+	expectedCount := 14
 	if disabled {
-		expectedCount = 6
+		expectedCount = 8
 	}
 
 	clusterName := drcluster.Name
