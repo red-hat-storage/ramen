@@ -1224,6 +1224,7 @@ func (in *RamenConfig) DeepCopyInto(out *RamenConfig) {
 	out.DrClusterOperator = in.DrClusterOperator
 	out.VolSync = in.VolSync
 	out.KubeObjectProtection = in.KubeObjectProtection
+	out.AdmissionPolicy = in.AdmissionPolicy
 	out.MultiNamespace = in.MultiNamespace
 }
 
