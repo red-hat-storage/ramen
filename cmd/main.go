@@ -146,10 +146,12 @@ func newManager(options *ctrl.Options) (ctrl.Manager, error) {
 
 func setupReconcilers(mgr ctrl.Manager, ramenConfig *ramendrv1alpha1.RamenConfig) {
 	if controllers.ControllerType == ramendrv1alpha1.DRHubType {
+		setupAdmissionPolicy(mgr, admission.DRPCPolicy)
 		setupReconcilersHub(mgr, ramenConfig)
 	}
 
 	if controllers.ControllerType == ramendrv1alpha1.DRClusterType {
+		setupAdmissionPolicy(mgr, admission.DRClusterPolicy)
 		setupReconcilersCluster(mgr, ramenConfig)
 	}
 }
@@ -250,8 +252,6 @@ func setupAdmissionPolicy(mgr ctrl.Manager, policy admission.Policy) {
 }
 
 func setupReconcilersHub(mgr ctrl.Manager, ramenConfig *ramendrv1alpha1.RamenConfig) {
-	setupAdmissionPolicy(mgr, admission.DRPCPolicy)
-
 	if err := (&controllers.DRPolicyReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
