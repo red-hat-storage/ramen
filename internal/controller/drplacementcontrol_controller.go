@@ -32,6 +32,7 @@ import (
 	rmnutil "github.com/ramendr/ramen/internal/controller/util"
 	"github.com/ramendr/ramen/internal/controller/volsync"
 	clrapiv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
+	ocmworkv1 "open-cluster-management.io/api/work/v1"
 )
 
 const (
@@ -763,6 +764,11 @@ func (r *DRPlacementControlReconciler) ensureVRGsDeleted(
 
 	for cluster, vrg := range vrgs {
 		if vrg.Spec.ReplicationState == replicationState {
+			if err := ensureManifestWorkOwnedByDRPC(mwu, mwu.BuildManifestWorkName(rmnutil.MWTypeVRG), cluster,
+				drpc); err != nil {
+				return err
+			}
+
 			if !ensureVRGsManagedByDRPC(r.Log, mwu, vrgs, drpc, vrgNamespace) {
 				return fmt.Errorf("%s VRG adoption in progress", replicationState)
 			}
@@ -2232,6 +2238,13 @@ func adoptVRG(
 		return !adopted
 	}
 
+	if !manifestWorkOwnedByDRPC(mw, drpc) {
+		log.Info("VRG ManifestWork belongs to another DRPC, not adopting it", "cluster", cluster, "name", mw.Name,
+			"ownerNamespace", mw.Annotations[DRPCNamespaceAnnotation], "ownerName", mw.Annotations[DRPCNameAnnotation])
+
+		return !adopted
+	}
+
 	if rmnutil.ResourceIsDeleted(mw) {
 		log.Info("VRG ManifestWork found deleted during adoption", "cluster", cluster)
 
@@ -2354,6 +2367,43 @@ func constructVRGFromView(viewVRG *rmn.VolumeReplicationGroup) *rmn.VolumeReplic
 	}
 
 	return vrg
+}
+
+// manifestWorkOwnedByDRPC reports whether a ManifestWork was created for this DRPC. ManifestWork names do not
+// include the DRPC namespace, so DRPCs with the same name in different namespaces can resolve to the same
+// ManifestWork; the DRPC name and namespace annotations tell them apart. A ManifestWork without these annotations
+// was created before Ramen set them and is treated as owned.
+func manifestWorkOwnedByDRPC(mw *ocmworkv1.ManifestWork, drpc *rmn.DRPlacementControl) bool {
+	annotations := mw.GetAnnotations()
+
+	if name, ok := annotations[DRPCNameAnnotation]; ok && name != drpc.Name {
+		return false
+	}
+
+	if namespace, ok := annotations[DRPCNamespaceAnnotation]; ok && namespace != drpc.Namespace {
+		return false
+	}
+
+	return true
+}
+
+// ensureManifestWorkOwnedByDRPC returns an error if the named ManifestWork exists and belongs to another DRPC.
+func ensureManifestWorkOwnedByDRPC(mwu rmnutil.MWUtil, mwName, cluster string, drpc *rmn.DRPlacementControl) error {
+	mw, err := mwu.FindManifestWork(mwName, cluster)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !manifestWorkOwnedByDRPC(mw, drpc) {
+		return fmt.Errorf("ManifestWork %s/%s belongs to DRPC %s/%s, not to this DRPC", cluster, mwName,
+			mw.Annotations[DRPCNamespaceAnnotation], mw.Annotations[DRPCNameAnnotation])
+	}
+
+	return nil
 }
 
 func ensureDRPCValidNamespace(drpc *rmn.DRPlacementControl, ramenConfig *rmn.RamenConfig) error {
