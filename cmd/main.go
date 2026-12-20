@@ -32,12 +32,14 @@ import (
 	cpcv1 "open-cluster-management.io/config-policy-controller/api/v1"
 	gppv1 "open-cluster-management.io/governance-policy-propagator/api/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	ramendrv1alpha1 "github.com/ramendr/ramen/api/v1alpha1"
 
 	controllers "github.com/ramendr/ramen/internal/controller"
+	"github.com/ramendr/ramen/internal/controller/admission"
 	argocdv1alpha1hack "github.com/ramendr/ramen/internal/controller/argocd"
 	rmnutil "github.com/ramendr/ramen/internal/controller/util"
 	recipe "github.com/ramendr/recipe/api/v1alpha1"
@@ -135,10 +137,12 @@ func newManager(options *ctrl.Options) (ctrl.Manager, error) {
 
 func setupReconcilers(mgr ctrl.Manager, ramenConfig *ramendrv1alpha1.RamenConfig) {
 	if controllers.ControllerType == ramendrv1alpha1.DRHubType {
+		setupAdmissionPolicy(mgr, admission.DRPCPolicy)
 		setupReconcilersHub(mgr)
 	}
 
 	if controllers.ControllerType == ramendrv1alpha1.DRClusterType {
+		setupAdmissionPolicy(mgr, admission.DRClusterPolicy)
 		setupReconcilersCluster(mgr, ramenConfig)
 	}
 }
@@ -198,6 +202,39 @@ func setupReconcilersCluster(mgr ctrl.Manager, ramenConfig *ramendrv1alpha1.Rame
 			setupLog.Error(err, "unable to create controller", "controller", "ReplicationGroupSource")
 			os.Exit(1)
 		}
+	}
+}
+
+// setupAdmissionPolicy keeps an admission policy in place that lets only users
+// with cluster-wide permissions on the policy's resources write them. This
+// stops namespace admins and editors, who may get access to Ramen resources
+// through OLM role aggregation, from directing the operators at other
+// namespaces or clusters. Setting admissionPolicy.disabled in the Ramen config
+// removes the policy.
+func setupAdmissionPolicy(mgr ctrl.Manager, policy admission.Policy) {
+	// Uncached, so the operator needs no list or watch access to admission
+	// policies.
+	c, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+	if err != nil {
+		setupLog.Error(err, "unable to create client for admission policy", "name", policy.Name)
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&admission.PolicyEnforcer{
+		Policy: policy,
+		Client: c,
+		Log:    ctrl.Log.WithName("admission"),
+		Disabled: func(ctx context.Context) (bool, error) {
+			_, ramenConfig, err := controllers.ConfigMapGet(ctx, mgr.GetAPIReader())
+			if err != nil {
+				return false, err
+			}
+
+			return ramenConfig.AdmissionPolicy.Disabled, nil
+		},
+	}); err != nil {
+		setupLog.Error(err, "unable to add admission policy enforcer", "name", policy.Name)
+		os.Exit(1)
 	}
 }
 
