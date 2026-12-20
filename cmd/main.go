@@ -33,12 +33,14 @@ import (
 	gppv1 "open-cluster-management.io/governance-policy-propagator/api/v1"
 	viewv1beta1 "open-cluster-management.io/multicloud-operators-subscription/pkg/apis/view/v1beta1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	ramendrv1alpha1 "github.com/ramendr/ramen/api/v1alpha1"
 
 	controllers "github.com/ramendr/ramen/internal/controller"
+	"github.com/ramendr/ramen/internal/controller/admission"
 	argocdv1alpha1hack "github.com/ramendr/ramen/internal/controller/argocd"
 	rmnutil "github.com/ramendr/ramen/internal/controller/util"
 	recipe "github.com/ramendr/recipe/api/v1alpha1"
@@ -211,7 +213,31 @@ func setupReconcilersCluster(mgr ctrl.Manager, ramenConfig *ramendrv1alpha1.Rame
 	}
 }
 
+// setupDRPCAdmissionPolicy keeps an admission policy in place that lets only
+// users with cluster-wide DRPlacementControl permissions write DRPCs. This
+// stops namespace admins and editors, who may get DRPC access through OLM role
+// aggregation, from directing the hub operator at other namespaces or clusters.
+func setupDRPCAdmissionPolicy(mgr ctrl.Manager) {
+	// Uncached, so the operator needs no list or watch access to admission
+	// policies.
+	c, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+	if err != nil {
+		setupLog.Error(err, "unable to create client for the DRPlacementControl admission policy")
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&admission.DRPCPolicyEnforcer{
+		Client: c,
+		Log:    ctrl.Log.WithName("admission"),
+	}); err != nil {
+		setupLog.Error(err, "unable to add the DRPlacementControl admission policy enforcer")
+		os.Exit(1)
+	}
+}
+
 func setupReconcilersHub(mgr ctrl.Manager) {
+	setupDRPCAdmissionPolicy(mgr)
+
 	if err := (&controllers.DRPolicyReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
