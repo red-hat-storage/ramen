@@ -56,6 +56,7 @@ rules:
   - validatingadmissionpolicies
   - validatingadmissionpolicybindings
   verbs:
+  - delete
   - get
   - update
 - apiGroups:
