@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -171,5 +172,45 @@ func TestAdoptionSkipsVRGManifestWorkOfAnotherDRPC(t *testing.T) {
 
 	if !ensureVRGsManagedByDRPC(logr.Discard(), mwu, vrgs, owner, ownershipTestVRGNamespace) {
 		t.Fatal("ensureVRGsManagedByDRPC() = false for the owner, want true")
+	}
+}
+
+func TestEnsureDRPCClustersInDRPolicy(t *testing.T) {
+	drPolicy := &rmn.DRPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy"},
+		Spec:       rmn.DRPolicySpec{DRClusters: []string{"east", "west"}},
+	}
+
+	tests := []struct {
+		name      string
+		preferred string
+		failover  string
+		wantErr   string
+	}{
+		{"no clusters set", "", "", ""},
+		{"both in the policy", "east", "west", ""},
+		{"preferred outside the policy", "north", "", `preferredCluster "north" is not a cluster of DRPolicy`},
+		{"failover outside the policy", "east", "north", `failoverCluster "north" is not a cluster of DRPolicy`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			drpc := &rmn.DRPlacementControl{
+				Spec: rmn.DRPlacementControlSpec{
+					PreferredCluster: tt.preferred,
+					FailoverCluster:  tt.failover,
+					DRPolicyRef:      corev1.ObjectReference{Name: drPolicy.Name},
+				},
+			}
+
+			err := ensureDRPCClustersInDRPolicy(drpc, drPolicy)
+
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("got error %v, want nil", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
