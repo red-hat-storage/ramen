@@ -32,6 +32,7 @@ import (
 	rmnutil "github.com/ramendr/ramen/internal/controller/util"
 	"github.com/ramendr/ramen/internal/controller/volsync"
 	clrapiv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
+	ocmworkv1 "open-cluster-management.io/api/work/v1"
 )
 
 const (
@@ -161,6 +162,16 @@ func (r *DRPlacementControlReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
+	// Validate before processing deletion: the finalizer can be set by whoever creates the DRPC, so a DRPC that
+	// Ramen never accepted can still reach finalization. Cleaning up with the namespaces of an invalid DRPC could
+	// delete resources that belong to other DRPCs, so an invalid DRPC keeps its finalizer until it is fixed.
+	err = ensureDRPCValidNamespace(drpc, ramenConfig)
+	if err != nil {
+		r.recordFailure(ctx, drpc, placementObj, "Error", err.Error(), logger)
+
+		return ctrl.Result{}, err
+	}
+
 	if isBeingDeleted(drpc, placementObj) {
 		// DPRC depends on User PlacementRule/Placement. If DRPC or/and the User PlacementRule is deleted,
 		// then the DRPC should be deleted as well. The least we should do here is to clean up DPRC.
@@ -179,13 +190,6 @@ func (r *DRPlacementControlReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	err = ensureDRPCValidNamespace(drpc, ramenConfig)
-	if err != nil {
-		r.recordFailure(ctx, drpc, placementObj, "Error", err.Error(), logger)
-
-		return ctrl.Result{}, err
-	}
-
 	err = r.ensureNoConflictingDRPCs(ctx, drpc, ramenConfig, logger)
 	if err != nil {
 		r.recordFailure(ctx, drpc, placementObj, "Error", err.Error(), logger)
@@ -194,6 +198,13 @@ func (r *DRPlacementControlReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	drPolicy, err := r.getAndEnsureValidDRPolicy(ctx, drpc, logger)
+	if err != nil {
+		r.recordFailure(ctx, drpc, placementObj, "Error", err.Error(), logger)
+
+		return ctrl.Result{}, err
+	}
+
+	err = ensureDRPCClustersInDRPolicy(drpc, drPolicy)
 	if err != nil {
 		r.recordFailure(ctx, drpc, placementObj, "Error", err.Error(), logger)
 
@@ -528,6 +539,25 @@ func (r *DRPlacementControlReconciler) getAndEnsureValidDRPolicy(ctx context.Con
 	return drPolicy, nil
 }
 
+// ensureDRPCClustersInDRPolicy returns an error if the preferred or failover cluster of the DRPC is not a cluster
+// of its DRPolicy. Ramen creates ManifestWorks and placement decisions for these clusters, so a cluster outside the
+// DRPolicy would deploy the workload to a cluster that the DRPolicy does not protect.
+func ensureDRPCClustersInDRPolicy(drpc *rmn.DRPlacementControl, drPolicy *rmn.DRPolicy) error {
+	drPolicyClusters := rmnutil.DRPolicyClusterNames(drPolicy)
+
+	for _, field := range []struct{ name, cluster string }{
+		{"preferredCluster", drpc.Spec.PreferredCluster},
+		{"failoverCluster", drpc.Spec.FailoverCluster},
+	} {
+		if field.cluster != "" && !slices.Contains(drPolicyClusters, field.cluster) {
+			return fmt.Errorf("%s %q is not a cluster of DRPolicy %q (clusters: %v)",
+				field.name, field.cluster, drPolicy.Name, drPolicyClusters)
+		}
+	}
+
+	return nil
+}
+
 func GetDRPolicy(ctx context.Context, client client.Client,
 	drpc *rmn.DRPlacementControl, log logr.Logger,
 ) (*rmn.DRPolicy, error) {
@@ -760,6 +790,11 @@ func (r *DRPlacementControlReconciler) ensureVRGsDeleted(
 
 	for cluster, vrg := range vrgs {
 		if vrg.Spec.ReplicationState == replicationState {
+			if err := ensureManifestWorkOwnedByDRPC(mwu, mwu.BuildManifestWorkName(rmnutil.MWTypeVRG), cluster,
+				drpc); err != nil {
+				return err
+			}
+
 			if !ensureVRGsManagedByDRPC(r.Log, mwu, vrgs, drpc, vrgNamespace) {
 				return fmt.Errorf("%s VRG adoption in progress", replicationState)
 			}
@@ -2229,6 +2264,13 @@ func adoptVRG(
 		return !adopted
 	}
 
+	if !manifestWorkOwnedByDRPC(mw, drpc) {
+		log.Info("VRG ManifestWork belongs to another DRPC, not adopting it", "cluster", cluster, "name", mw.Name,
+			"ownerNamespace", mw.Annotations[DRPCNamespaceAnnotation], "ownerName", mw.Annotations[DRPCNameAnnotation])
+
+		return !adopted
+	}
+
 	if rmnutil.ResourceIsDeleted(mw) {
 		log.Info("VRG ManifestWork found deleted during adoption", "cluster", cluster)
 
@@ -2351,6 +2393,43 @@ func constructVRGFromView(viewVRG *rmn.VolumeReplicationGroup) *rmn.VolumeReplic
 	}
 
 	return vrg
+}
+
+// manifestWorkOwnedByDRPC reports whether a ManifestWork was created for this DRPC. ManifestWork names do not
+// include the DRPC namespace, so DRPCs with the same name in different namespaces can resolve to the same
+// ManifestWork; the DRPC name and namespace annotations tell them apart. A ManifestWork without these annotations
+// was created before Ramen set them and is treated as owned.
+func manifestWorkOwnedByDRPC(mw *ocmworkv1.ManifestWork, drpc *rmn.DRPlacementControl) bool {
+	annotations := mw.GetAnnotations()
+
+	if name, ok := annotations[DRPCNameAnnotation]; ok && name != drpc.Name {
+		return false
+	}
+
+	if namespace, ok := annotations[DRPCNamespaceAnnotation]; ok && namespace != drpc.Namespace {
+		return false
+	}
+
+	return true
+}
+
+// ensureManifestWorkOwnedByDRPC returns an error if the named ManifestWork exists and belongs to another DRPC.
+func ensureManifestWorkOwnedByDRPC(mwu rmnutil.MWUtil, mwName, cluster string, drpc *rmn.DRPlacementControl) error {
+	mw, err := mwu.FindManifestWork(mwName, cluster)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return nil
+		}
+
+		return err
+	}
+
+	if !manifestWorkOwnedByDRPC(mw, drpc) {
+		return fmt.Errorf("ManifestWork %s/%s belongs to DRPC %s/%s, not to this DRPC", cluster, mwName,
+			mw.Annotations[DRPCNamespaceAnnotation], mw.Annotations[DRPCNameAnnotation])
+	}
+
+	return nil
 }
 
 func ensureDRPCValidNamespace(drpc *rmn.DRPlacementControl, ramenConfig *rmn.RamenConfig) error {
