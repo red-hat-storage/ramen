@@ -140,6 +140,33 @@ type RamenConfig struct {
 		// Enable s3 secret distribution and management across dr-clusters
 		S3SecretDistributionEnabled bool `json:"s3SecretDistributionEnabled,omitempty"`
 
+		// recipe operator (Recipe CRD) Subscription deployment automation. Only takes
+		// effect when DeploymentAutomationEnabled is also true, since the Recipe
+		// Subscription relies on the same dr-cluster namespace and OperatorGroup that
+		// dr-cluster operator automation provisions.
+		RecipeSubscription struct {
+			// recipe Subscription deployment automation enabled
+			Enabled bool `json:"enabled,omitempty"`
+
+			// channel name
+			ChannelName string `json:"channelName,omitempty"`
+
+			// package name
+			PackageName string `json:"packageName,omitempty"`
+
+			// namespace name
+			NamespaceName string `json:"namespaceName,omitempty"`
+
+			// catalog source name
+			CatalogSourceName string `json:"catalogSourceName,omitempty"`
+
+			// catalog source namespace name
+			CatalogSourceNamespaceName string `json:"catalogSourceNamespaceName,omitempty"`
+
+			// cluster service version name
+			ClusterServiceVersionName string `json:"clusterServiceVersionName,omitempty"`
+		} `json:"recipeSubscription,omitempty"`
+
 		// channel name
 		ChannelName string `json:"channelName,omitempty"`
 
@@ -181,6 +208,15 @@ type RamenConfig struct {
 		// Velero namespace input
 		VeleroNamespaceName string `json:"veleroNamespaceName,omitempty"`
 	} `json:"kubeObjectProtection,omitempty"`
+
+	// AdmissionPolicy configures the ValidatingAdmissionPolicies that Ramen
+	// installs to restrict who can write Ramen custom resources.
+	AdmissionPolicy struct {
+		// Disabled removes the admission policies and stops Ramen from
+		// re-creating them. Use it only to recover when a policy blocks
+		// legitimate writes. Defaults to false.
+		Disabled bool `json:"disabled,omitempty"`
+	} `json:"admissionPolicy,omitempty"`
 
 	MultiNamespace struct {
 		// Enables feature to protect resources in namespaces other than VRG's
